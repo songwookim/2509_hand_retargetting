@@ -1,7 +1,6 @@
 import cv2
 import math
 import numpy as np
-from collections import deque, defaultdict
 import time
 import csv
 
@@ -72,9 +71,6 @@ VISIBLE_FINGERS = {"THUMB", "INDEX", "MIDDLE"}
 
 # 실시간 토글 가능한 보완각 시각화 옵션 (r 키로 전환)
 complement_visual_enabled = True  # False=원각, True=보완각(360-angle)
-debug_overlay_enabled = True  # 디버그 오버레이 표시 플래그(키 토글 없음)
-AUTO_BASELINE_ENABLED = True   # 손가락 완전 펴짐(raw 증가) 감지 시 baseline 자동 상향 조정
-BASE_DEADBAND_DEG = 2.0        # deadband (펴짐 판정) 각도 차이
 
 # 관절 인덱스 정의 (MediaPipe: 0=wrist)
 FINGERS = {
@@ -90,9 +86,6 @@ FINGERS = {
 CLAMP_QPOS_SYMM = True
 CLAMP_QPOS_MIN = -1.57
 CLAMP_QPOS_MAX =  1.57
-STANDARDIZE_JOINT_RANGE = True  # Option B: 모든 조인트를 동일한 대칭 범위로 매핑
-# 엄지 리타게팅 qpos 방향 반전 (True면 굽힐 때 기존과 반대 부호)
-REVERSE_THUMB_IN_MAPPING = True
 # 전역 qpos 방향(필요 시 전체 반전용 토글, 'x' 키로 전환)
 GLOBAL_QPOS_SIGN = -1  # +1 기본, -1로 두면 전체 반대 방향
 # 매핑 모드: 'signed_angle' (0~360 → -180~180 직접 매핑), 'bend' (기존 굴곡 기반)
@@ -121,22 +114,7 @@ def set_zero_from_angles(angles_raw):
 
 # 이전 프레임 명령 저장 (스무딩/속도 제한용)
 _prev_qpos_cmd = {}
-# 캘리브레이션 baseline raw angles 저장
-calib_raw = {f: {} for f in FINGERS}
-
-# 각 조인트의 굴곡 범위 (도)
-RANGE_DEG = {
-    "THUMB":  {"CMC": (0, 180), "MCP": (0, 180), "IP": (0, 180)},
-    "INDEX":  {"MCP": (0, 180), "PIP": (0, 180), "DIP": (0, 180)},
-    "MIDDLE": {"MCP": (0, 180), "PIP": (0, 180), "DIP": (0, 180)},
-}
-
-# 버퍼 설정
-BUF_SEC = 1.0
-DERIV_THR = 1.5  # deg/s
-STD_THR = 3.0    # 정지 시 표준편차 허용치 (도)
-FPS_EST = 30.0
-N_BUF = int(BUF_SEC * FPS_EST)
+# (디버그 오버레이 제거에 따라 calib_raw 저장소도 제거)
 
 # DClaw 조인트 이름 (실제 모델에 맞게)
 DCLAW_JOINTS = {
@@ -159,8 +137,7 @@ try:
     mj.mjv_defaultFreeCamera(model, cam)
     cam.distance = 1.0
     
-    # 시각화 옵션
-    opt = mj.MjvOption()
+    # 시각화 옵션(미사용)
     
     # 뷰어 시작
     viewer = mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False)
@@ -176,13 +153,10 @@ except Exception as e:
     viewer = None
 
 def map_angle_to_dclaw(finger, joint, raw_angle):
-    """raw 인간 관절 각(펴짐≈baseline)을 DClaw qpos로 매핑.
-    - 서명값 사용: delta = baseline - raw
-      * 굴곡(raw < baseline)   → delta > 0  → qpos 양수
-      * 과신전(raw > baseline) → delta < 0  → qpos 음수
-    - 캘리브레이션 전(미설정): baseline=180 가정.
-    - 정규화: norm_signed = clamp(delta / min(baseline, 180), -1, 1)
-    - 데드밴드: |delta| < BASE_DEADBAND_DEG → norm_signed = 0
+    """사람 관절 각도(raw, 0~360)를 DClaw qpos로 매핑.
+    - 기준점: 180도를 중심으로 -180~+180(도)로 중심화 후 라디안 변환
+    - 방향: 손가락별 JOINT_ORIENTATION 및 GLOBAL_QPOS_SIGN 적용
+    - 스케일: QPOS_GAIN 적용 후 대칭 클램프(±1.57) 선택적 적용
     """
     if raw_angle is None:
         return 0.0
@@ -198,8 +172,7 @@ def map_angle_to_dclaw(finger, joint, raw_angle):
     sdir = sdir[jidx] if jidx < len(sdir) else 1
 
     if MAP_MODE == 'signed_angle':
-        # 0~360 → -180~180 직접 매핑 후, 요청대로 (signed_deg - 360) 사용
-        # signed_deg = raw_c if raw_c <= 180.0 else raw_c - 360.0
+    # 0~360 → -180~+180 직접 매핑(180을 중심으로)
         deg = raw_c - 180.0
         qpos_target = math.radians(deg) * sdir * GLOBAL_QPOS_SIGN
         # 스케일 적용
@@ -215,6 +188,9 @@ def map_angle_to_dclaw(finger, joint, raw_angle):
 
 def control_dclaw(angles_raw):
     """raw(사람 관절 각, 펴짐≈180) -> bend -> qpos 매핑 후 적용"""
+    # MuJoCo가 비활성인 경우 안전 종료
+    if not mujoco_available or model is None or data is None:
+        return
     joints_by_finger = {f: (["CMC", "MCP", "IP"] if f == "THUMB" else ["MCP", "PIP", "DIP"]) for f in USE_FINGERS}
     for finger, joints in joints_by_finger.items():
         names = DCLAW_JOINTS.get(finger, [])
@@ -253,19 +229,6 @@ def control_dclaw(angles_raw):
     if viewer and viewer.is_running():
         viewer.sync()
 
-def compute_qpos_targets(angles_raw):
-    """현재 raw 각도로부터 각 DClaw 조인트 타겟 qpos 계산 (viewer 적용 전 디버그용)."""
-    results = {f: {} for f in USE_FINGERS}
-    for finger in USE_FINGERS:
-        joints = ["CMC", "MCP", "IP"] if finger == "THUMB" else ["MCP", "PIP", "DIP"]
-        for j in joints:
-            rawv = angles_raw.get(finger, {}).get(j) if finger in angles_raw else None
-            raw_disp = apply_display_transform(finger, rawv)
-            q = map_angle_to_dclaw(finger, j, raw_disp)
-            # 제로 오프셋 적용
-            q -= ZERO_QPOS_REF.get(finger, {}).get(j, 0.0)
-            results[finger][j] = q
-    return results
 
 def get_current_qpos():
     """MuJoCo 실제 현재 qpos (선택된 DClaw 조인트) 조회"""
@@ -312,12 +275,7 @@ hands = mp_hands.Hands(
     min_tracking_confidence=0.6
 )
 
-# 버퍼 초기화
-angle_buf = {f: {j: deque(maxlen=N_BUF) for (_, _, _, j) in FINGERS[f] if f in USE_FINGERS} for f in FINGERS}
-tipdist_buf = {f: deque(maxlen=N_BUF) for f in USE_FINGERS}
-
-# 캘리브레이션 데이터
-calib = defaultdict(dict)
+# (이전 버전의 각도/거리 버퍼는 현재 미사용이므로 제거)
 
 # 로깅 변수
 log_enabled = True
@@ -597,85 +555,6 @@ try:
                         draw_label_near(img, pix, j, f"{name}:{disp_ang:.0f}°")
                         draw_angle_arc(img, pix, i, j, k, disp_ang)
 
-            # 디버그 오버레이
-            if debug_overlay_enabled:
-                qpos_targets = compute_qpos_targets(angles_raw)
-                qpos_actual = get_current_qpos()
-                dbg_lines = [
-                    "[DEBUG] raw/base/bend(n)/qpos (mode=%s, gain=%.2f, alpha=%.2f, step=%.2f, autoBase=%s, sign=%s)" % (
-                        MAP_MODE, QPOS_GAIN, QPOS_SMOOTH_ALPHA, QPOS_STEP_MAX,
-                        "ON" if AUTO_BASELINE_ENABLED else "OFF",
-                        "+1" if GLOBAL_QPOS_SIGN >= 0 else "-1"
-                    )
-                ] 
-                for finger in USE_FINGERS:
-                    joints = ["CMC", "MCP", "IP"] if finger == "THUMB" else ["MCP", "PIP", "DIP"]
-                    parts = []
-                    for jn in joints:
-                        r = angles_raw.get(finger, {}).get(jn)
-                        b = calib_raw.get(finger, {}).get(jn)
-                        bd = angles_bend.get(finger, {}).get(jn)
-                        qp = qpos_targets.get(finger, {}).get(jn)
-                        if r is None:
-                            continue
-                        # qpos 실제 값 vs 타겟 (실제는 아직 이전 frame일 수 있음)
-                        if mujoco_available and model is not None:
-                            # 실제 현재 qpos (모델 기준) 가져오기
-                            joint_names = DCLAW_JOINTS.get(finger, [])
-                            if finger == "THUMB":
-                                order = ["CMC", "MCP", "IP"]
-                            else:
-                                order = ["MCP", "PIP", "DIP"]
-                            try:
-                                idx = order.index(jn)
-                                mj_name = joint_names[idx]
-                                jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, mj_name)
-                                if jid >= 0:
-                                    adr = model.jnt_qposadr[jid]
-                                    q_actual = data.qpos[adr]
-                                else:
-                                    q_actual = None
-                            except Exception:
-                                q_actual = None
-                        else:
-                            q_actual = None
-                        # baseline 기반 bend/norm 재계산 (서명값 delta; 과신전은 음수)
-                        base_ref = b if (b is not None and b > 0) else 180.0
-                        base_eff2 = min(base_ref, 180.0)
-                        r_clip = None
-                        norm2 = None
-                        if r is not None:
-                            r_clip = min(max(r, 0.0), 360.0)
-                            bend2 = max(0.0, base_eff2 - min(r_clip, base_eff2))
-                            delta2 = base_ref - r_clip
-                            if abs(delta2) < BASE_DEADBAND_DEG:
-                                norm2 = 0.0
-                            else:
-                                norm2 = delta2 / base_eff2 if base_eff2 > 0 else 0.0
-                        if q_actual is not None:
-                            parts.append(f"{jn}:{r:5.1f}/{base_ref:5.1f}/{bd if bd is not None else '-':>5}({norm2 if norm2 is not None else 0:.2f})/{qp:5.3f}|{q_actual:5.3f}")
-                        else:
-                            parts.append(f"{jn}:{r:5.1f}/{base_ref:5.1f}/{bd if bd is not None else '-':>5}({norm2 if norm2 is not None else 0:.2f})/{qp:5.3f}")
-                    if parts:
-                        dbg_lines.append(f"{finger}: " + ' '.join(parts))
-                # QPOS 요약 한 줄
-                if qpos_actual:
-                    flat = []
-                    for f in USE_FINGERS:
-                        for jn, val in qpos_actual.get(f, {}).items():
-                            flat.append(f"{f[0]}-{jn}:{val:.2f}")
-                    if flat:
-                        dbg_lines.append("QPOS:" + ' '.join(flat))
-                # 배경 박스
-                box_w = 560
-                box_h = 16 * (len(dbg_lines) + 1)
-                overlay = img.copy()
-                cv2.rectangle(overlay, (w - box_w - 10, 10), (w - 10, 10 + box_h), (0, 0, 0), -1)
-                cv2.addWeighted(overlay, 0.4, img, 0.6, 0, img)
-                y_off = 28
-                for ln in dbg_lines:
-                    draw_text(img, ln, w - box_w, y_off, (255, 255, 0))
-                    y_off += 16
 
             # DClaw 제어
             control_dclaw(angles_raw)
@@ -691,7 +570,6 @@ try:
                         bendv = angles_bend.get(f, {}).get(j)
                         row[f"{f}_{j}_RAW"] = round(rawv, 2) if rawv is not None else None
                         row[f"{f}_{j}_BEND"] = round(bendv, 2) if bendv is not None else None
-                    row[f"{f}_tipm"] = tipdist_buf[f][-1] if tipdist_buf[f] else None  # type: ignore
                 log_writer.writerow(row)
 
     # 키 입력 처리
@@ -718,7 +596,6 @@ try:
                     for j in joints:
                         fieldnames.append(f"{f}_{j}_RAW")
                         fieldnames.append(f"{f}_{j}_BEND")
-                    fieldnames.append(f"{f}_tipm")
                 log_writer = csv.DictWriter(log_f, fieldnames=fieldnames)
                 log_writer.writeheader()
                 print("[Log] angles_log.csv START")
